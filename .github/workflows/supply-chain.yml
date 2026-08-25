@@ -21,21 +21,67 @@ on:
 permissions:
   contents: read
 
+# Two osv-scanner jobs, dispatched on event, because the upstream reusable
+# workflows are NOT interchangeable:
+#
+#   osv-scanner-reusable.yml     scans once, and calls the reporter with
+#                                `--new=results.json` and NO `--old=`.
+#   osv-scanner-reusable-pr.yml  scans the base branch AND the head, then
+#                                calls the reporter with both `--old=` and `--new=`.
+#
+# `--new` is the input FILENAME, not a filter. In cmd/osv-reporter, an unset
+# `--old` leaves the baseline empty and the diff against empty returns
+# everything. So calling the single-scan workflow on a pull_request reports every
+# pre-existing finding in the tree as "new" and fails the PR on arrival — which
+# it did, 12 times running, for one unfixed lockfile CVE nobody's PR introduced.
+# Only reusable-pr.yml has a base-branch baseline. Split accordingly.
+#
+# `fail-on-vuln` stays hard (the default) on BOTH. With dispatch correct, a PR
+# fails only on findings it actually introduced, so softening the PR job would
+# discard the one signal worth keeping.
 jobs:
-  osv-scanner:
-    # Flags known-vulnerable and known-malicious packages from your lockfiles.
-    # Uses the reusable action so PRs only report *newly introduced* findings.
+  osv-scan-pr:
+    # PRs: diff head against base, report only what this PR introduces.
+    if: github.event_name == 'pull_request'
+    # NOTE: the action publishes no moving @v2 major tag — only specific tags
+    # (v2.0.0 .. v2.3.8). Pin to the release commit SHA (the `# vX.Y.Z` comment
+    # is what Dependabot bumps); a bare @v2 fails ref resolution → "No jobs run".
+    # Both reusable workflows live in this repo, so one SHA pins both.
     permissions:
+      # The reusable workflow REQUIRES these; the top-level contents:read ceiling
+      # above would otherwise cap the token and fail validation before any job runs.
       actions: read
       contents: read
       security-events: write
-    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@9a498708959aeaef5ef730655706c5a1df1edbc2 # v2.3.8
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@9a498708959aeaef5ef730655706c5a1df1edbc2 # v2.3.8
     with:
       # Scan the whole tree; it auto-detects package-lock.json, pnpm-lock.yaml,
       # uv.lock, requirements.txt, etc.
       scan-args: |-
         -r
         ./
+      # SARIF upload to the Security tab needs GitHub Advanced Security on
+      # PRIVATE repos (paid); without it the upload step fails the job even with
+      # zero vulns. Default off so the scan works on any repo — it still runs and
+      # `fail-on-vuln` still gates CI; findings appear in the Actions log.
+      # On a PUBLIC repo, flip this to true to get the free Security-tab dashboard.
+      upload-sarif: false
+
+  osv-scan-full:
+    # push + schedule: whole-tree scan with no baseline. This is where a
+    # pre-existing finding SHOULD be loud — it's a repo-level problem, and the
+    # weekly cron is what catches a MAL record published after merge.
+    if: github.event_name != 'pull_request'
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@9a498708959aeaef5ef730655706c5a1df1edbc2 # v2.3.8
+    with:
+      scan-args: |-
+        -r
+        ./
+      upload-sarif: false
 
   guarddog:
     # Behavioural scan of declared dependencies for both ecosystems.
